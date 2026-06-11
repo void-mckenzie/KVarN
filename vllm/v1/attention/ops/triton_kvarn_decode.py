@@ -473,6 +473,7 @@ def _kvarn_pool_gather_packed_kernel(  # noqa: SUPERSEDED by _kvarn_build_packed
 @triton.jit
 def _kvarn_fused_decode_kernel(
     Q_ptr,              # [B, Hq, D]                               fp16 (rotated)
+    QBias_ptr,          # [B, Hq]                                  fp32 (or None)
     Block_table_ptr,    # [B, max_blocks]                          int32
     Seq_lens_ptr,       # [B]                                      int32
     Block_to_slot_ptr,  # [num_blocks_lookup]                      int32 (-1 = int4)
@@ -483,6 +484,7 @@ def _kvarn_fused_decode_kernel(
     scale,
     # strides
     stride_q_b, stride_q_h,
+    stride_qb_b, stride_qb_h,
     stride_bt_b,
     stride_kv_b, stride_kv_h,
     stride_pool_b, stride_pool_t, stride_pool_h,
@@ -533,6 +535,12 @@ def _kvarn_fused_decode_kernel(
     # q: [Q_PER_KV_PAD, D] — padded lanes masked to 0 (no OOB read past Hq).
     q = tl.load(Q_ptr + b * stride_q_b + (hq0 + qh)[:, None] * stride_q_h
                 + d_offs[None, :], mask=qmask[:, None], other=0.0).to(tl.float32)
+
+    # Load scalar bias per query head (for PCA)
+    if QBias_ptr is not None:
+        q_bias = tl.load(QBias_ptr + b * stride_qb_b + (hq0 + qh) * stride_qb_h, mask=qmask, other=0.0).to(tl.float32)
+    else:
+        q_bias = tl.zeros([Q_PER_KV_PAD], dtype=tl.float32)
 
     m_i = tl.full([Q_PER_KV_PAD], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([Q_PER_KV_PAD], dtype=tl.float32)
@@ -611,6 +619,7 @@ def _kvarn_fused_decode_kernel(
 
             # scores[h,c] = q·Kᵀ via tensor cores (q [Q_PER_KV,D] · K_dg [D,BN]).
             scores = tl.dot(q, K_dg)                                                   # [Q_PER_KV, BN]
+            scores = scores + q_bias[:, None]
             scores = tl.where(cmask[None, :], scores * scale, -float("inf"))
             m_new = tl.maximum(m_i, tl.max(scores, axis=1))                            # [Q_PER_KV]
             p = tl.exp(scores - m_new[:, None])                                        # [Q_PER_KV, BN]
@@ -635,12 +644,13 @@ def _kvarn_fused_decode_kernel(
 
 @triton.jit
 def _kvarn_fused_decode_stage1(
-    Q_ptr, Block_table_ptr, Seq_lens_ptr, Block_to_slot_ptr, KV_cache_ptr,
+    Q_ptr, QBias_ptr, Block_table_ptr, Seq_lens_ptr, Block_to_slot_ptr, KV_cache_ptr,
     Tail_K_pool_ptr, Tail_V_pool_ptr,
     MidO_ptr,           # [N, NUM_KV_SPLITS, D]            fp32 (O_s = acc/l per split)
     MidLse_ptr,         # [N, NUM_KV_SPLITS]               fp32 (lse_s = m + log l)
     scale,
     stride_q_b, stride_q_h,
+    stride_qb_b, stride_qb_h,
     stride_bt_b,
     stride_kv_b, stride_kv_h,
     stride_pool_b, stride_pool_t, stride_pool_h,
@@ -678,6 +688,11 @@ def _kvarn_fused_decode_stage1(
     d_shift_v = (d_offs % PACK_V) * V_BITS
     q = tl.load(Q_ptr + b * stride_q_b + (hq0 + qh)[:, None] * stride_q_h
                 + d_offs[None, :], mask=qmask[:, None], other=0.0).to(tl.float32)
+
+    if QBias_ptr is not None:
+        q_bias = tl.load(QBias_ptr + b * stride_qb_b + (hq0 + qh) * stride_qb_h, mask=qmask, other=0.0).to(tl.float32)
+    else:
+        q_bias = tl.zeros([Q_PER_KV_PAD], dtype=tl.float32)
 
     m_i = tl.full([Q_PER_KV_PAD], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([Q_PER_KV_PAD], dtype=tl.float32)
@@ -741,6 +756,7 @@ def _kvarn_fused_decode_stage1(
                 Vc = (q_V * s_row_V[:, None] + zp_V[:, None]) * s_col_V[None, :]
 
             scores = tl.dot(q, K_dg)
+            scores = scores + q_bias[:, None]
             scores = tl.where(cmask[None, :], scores * scale, -float("inf"))
             m_new = tl.maximum(m_i, tl.max(scores, axis=1))
             p = tl.exp(scores - m_new[:, None])
@@ -790,6 +806,7 @@ def _kvarn_fused_decode_stage2(
 
 def kvarn_decode_attention(
     query: torch.Tensor,                # [B, Hq, D]   fp16/bf16
+    q_bias: torch.Tensor,               # [B, Hq]      fp32 or None
     kv_cache: torch.Tensor,             # [num_blocks, num_kv_heads, TILE_BYTES] uint8
     hadamard: torch.Tensor,             # [D, D]       fp32
     scale: float,
@@ -831,7 +848,10 @@ def kvarn_decode_attention(
     H16 = impl._H_fp16 if impl._H_fp16 is not None else hadamard.to(torch.float16)
     q_rot_fp16 = impl._q_rot_fp16_buf[:N]
     with torch.profiler.record_function("kvarn_q_rotation"):
-        torch.mm(query.reshape(N, D), H16, out=q_rot_fp16)
+        if os.environ.get("KVARN_USE_PCA") == "1" and impl._W_k is not None:
+            torch.mm(query.reshape(N, D), impl._W_k, out=q_rot_fp16)
+        else:
+            torch.mm(query.reshape(N, D), H16, out=q_rot_fp16)
 
     # 2+3. Attention. Two paths (KVARN_FUSED_DECODE, default fused):
     #   FUSED      — one kernel reads int4/pool directly, dequants in registers,
@@ -899,9 +919,11 @@ def kvarn_decode_attention(
         fused_out = impl._fused_out_buf[:N]               # [N, D] fp16
         with torch.profiler.record_function("kvarn_fused_decode"):
             _kvarn_fused_decode_kernel[(B, Hk)](
-                q_rot_fp16, md.block_table, md.seq_lens, impl._block_to_slot_t,
+                q_rot_fp16, q_bias, md.block_table, md.seq_lens, impl._block_to_slot_t,
                 kv_cache, impl._tail_K_pool, impl._tail_V_pool, fused_out, scale,
-                Hq * D, D, md.block_table.stride(0),
+                Hq * D, D, 
+                Hq if q_bias is not None else 0, 1 if q_bias is not None else 0,
+                md.block_table.stride(0),
                 kv_cache.stride(0), kv_cache.stride(1),
                 impl._tail_K_pool.stride(0), impl._tail_K_pool.stride(1), impl._tail_K_pool.stride(2),
                 Hq * D, D, **common,                       # autotune fills BLOCK_N + warps + stages
@@ -914,9 +936,11 @@ def kvarn_decode_attention(
         fused_out = impl._fused_out_buf[:N]
         with torch.profiler.record_function("kvarn_fused_decode_s1"):
             _kvarn_fused_decode_stage1[(B, Hk, SPLITS)](
-                q_rot_fp16, md.block_table, md.seq_lens, impl._block_to_slot_t,
+                q_rot_fp16, q_bias, md.block_table, md.seq_lens, impl._block_to_slot_t,
                 kv_cache, impl._tail_K_pool, impl._tail_V_pool, mid_o, mid_lse, scale,
-                Hq * D, D, md.block_table.stride(0),
+                Hq * D, D,
+                Hq if q_bias is not None else 0, 1 if q_bias is not None else 0,
+                md.block_table.stride(0),
                 kv_cache.stride(0), kv_cache.stride(1),
                 impl._tail_K_pool.stride(0), impl._tail_K_pool.stride(1), impl._tail_K_pool.stride(2),
                 mid_o.stride(0), mid_o.stride(1), mid_lse.stride(0),
@@ -968,5 +992,8 @@ def kvarn_decode_attention(
     # 4. Un-rotate output — single fp16 tensor-core matmul (V was rotated, so
     #    the attention output lives in the rotated frame). out = out_rot · H.
     with torch.profiler.record_function("kvarn_output_unrotation"):
-        out_unrot = torch.mm(output_rot.reshape(N, D), H16)   # fresh fp16
+        if os.environ.get("KVARN_USE_PCA") == "1" and impl._W_v is not None:
+            out_unrot = torch.mm(output_rot.reshape(N, D), impl._W_v.T) + impl._mean_v.view(1, D)
+        else:
+            out_unrot = torch.mm(output_rot.reshape(N, D), H16)   # fresh fp16
         return out_unrot.view(B, Hq, D).to(out_dtype)

@@ -155,6 +155,42 @@ def kvarn_store_tile_k(
     }
 
 
+def kvarn_store_tile_k_pca(
+    k_tile_pca: torch.Tensor,
+    bits: int,
+) -> dict[str, torch.Tensor]:
+    """Quantize one PCA-projected K tile directly without Sinkhorn.
+    
+    Args:
+        k_tile_pca: ``[D, group]`` fp32 / fp16 — after PCA projection.
+        bits: key bit-width (4).
+        
+    Returns dict with packed cache record:
+        q_packed_uint8 : ``[D, group/2]`` uint8
+        s_col_K        : ``[D]``        fp16
+        zp_K           : ``[D]``        fp16
+        s_row_K        : ``[group]``    fp16   (all 1.0s to bypass sinkhorn)
+    """
+    assert bits == 4
+    tile = k_tile_pca.float()
+    D, G = tile.shape
+
+    q, rtn_scale, rtn_zp = _asymmetric_rtn_per_row(tile, bits=bits)
+
+    s_col_K = rtn_scale.squeeze(-1)              # [D]
+    zp_K = rtn_zp.squeeze(-1)                    # [D]
+    s_row_K = torch.ones(G, dtype=torch.float16, device=tile.device) # [G]
+
+    q_packed = _pack_4bit(q)                     # [D, G/2]
+
+    return {
+        "q_packed_uint8": q_packed,
+        "s_col_K": s_col_K.to(torch.float16),
+        "zp_K": zp_K.to(torch.float16),
+        "s_row_K": s_row_K,
+    }
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # V tile store: per-token RTN, [group, D] orientation
 # ──────────────────────────────────────────────────────────────────────────────
@@ -280,6 +316,42 @@ def kvarn_store_tile_v(
     return {
         "q_packed_uint8": q_packed,
         "s_col_V": s_col_V.to(torch.float16),
+        "s_row_V": s_row_V.to(torch.float16),
+        "zp_V": zp_V.to(torch.float16),
+    }
+
+
+def kvarn_store_tile_v_pca(
+    v_tile_pca: torch.Tensor,
+    bits: int,
+) -> dict[str, torch.Tensor]:
+    """Quantize one PCA-projected V tile directly without Sinkhorn.
+    
+    Args:
+        v_tile_pca: ``[group, D]`` fp32 / fp16 — after PCA projection.
+        bits: value bit-width (4).
+        
+    Returns dict with packed cache record:
+        q_packed_uint8 : ``[group, D/2]`` uint8
+        s_col_V        : ``[D]``        fp16   (all 1.0s to bypass sinkhorn)
+        s_row_V        : ``[group]``    fp16
+        zp_V           : ``[group]``    fp16
+    """
+    assert bits == 4
+    tile = v_tile_pca.float()
+    G, D = tile.shape
+
+    q, rtn_scale, rtn_zp = _asymmetric_rtn_per_row(tile, bits=bits)
+
+    s_row_V = rtn_scale.squeeze(-1)              # [G]
+    zp_V = rtn_zp.squeeze(-1)                    # [G]
+    s_col_V = torch.ones(D, dtype=torch.float16, device=tile.device) # [D]
+
+    q_packed = _pack_4bit(q)                     # [G, D/2]
+
+    return {
+        "q_packed_uint8": q_packed,
+        "s_col_V": s_col_V,
         "s_row_V": s_row_V.to(torch.float16),
         "zp_V": zp_V.to(torch.float16),
     }

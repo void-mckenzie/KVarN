@@ -848,8 +848,25 @@ def kvarn_decode_attention(
     H16 = impl._H_fp16 if impl._H_fp16 is not None else hadamard.to(torch.float16)
     q_rot_fp16 = impl._q_rot_fp16_buf[:N]
     with torch.profiler.record_function("kvarn_q_rotation"):
-        if os.environ.get("KVARN_USE_PCA") == "1" and impl._W_k is not None:
-            torch.mm(query.reshape(N, D), impl._W_k, out=q_rot_fp16)
+        if os.environ.get("KVARN_USE_PCA") == "1" and impl._pca_weights and impl._layer_id in impl._pca_weights:
+            pca = impl._pca_weights[impl._layer_id]
+            # query is [N_q, Hq, D]. W_k is [Hk, D, D].
+            N_q, Hq, D_q = query.shape
+            Hk = impl.num_kv_heads
+            q_per_kv = Hq // Hk
+            q_per_kv_pad = 1 << (q_per_kv - 1).bit_length() if q_per_kv > 1 else 1
+            if q_per_kv != q_per_kv_pad:
+                # Expand W_k from [Hk, D, D] to [Hq, D, D] using repeat_interleave
+                W_k_expanded = torch.repeat_interleave(pca['W_k'], q_per_kv, dim=0) # [Hq, D, D]
+            else:
+                W_k_expanded = pca['W_k'].unsqueeze(1).expand(Hk, q_per_kv, D_q, D_q).reshape(Hq, D_q, D_q)
+            
+            # Map query [N_q, Hq, D] against W_k_expanded [Hq, D_q, D_q] 
+            # q_rot[n, h, d] = sum_e q[n, h, e] * W[h, e, d]
+            q_pca = torch.einsum('n h e, h e d -> n h d', query, W_k_expanded.to(query.device).to(query.dtype))
+            
+            # Use q_pca to fill q_rot_fp16
+            q_rot_fp16.copy_(q_pca.reshape(N, D_q))
         else:
             torch.mm(query.reshape(N, D), H16, out=q_rot_fp16)
 
@@ -992,8 +1009,28 @@ def kvarn_decode_attention(
     # 4. Un-rotate output — single fp16 tensor-core matmul (V was rotated, so
     #    the attention output lives in the rotated frame). out = out_rot · H.
     with torch.profiler.record_function("kvarn_output_unrotation"):
-        if os.environ.get("KVARN_USE_PCA") == "1" and impl._W_v is not None:
-            out_unrot = torch.mm(output_rot.reshape(N, D), impl._W_v.T) + impl._mean_v.view(1, D)
+        if os.environ.get("KVARN_USE_PCA") == "1" and impl._pca_weights and impl._layer_id in impl._pca_weights:
+            pca = impl._pca_weights[impl._layer_id]
+            # output_rot is always viewable as [B, Hq, D] based on the Triton kernel output
+            out_rot_view = output_rot.view(B, Hq, D)
+            
+            Hk = impl.num_kv_heads
+            q_per_kv = Hq // Hk
+            q_per_kv_pad = 1 << (q_per_kv - 1).bit_length() if q_per_kv > 1 else 1
+            if q_per_kv != q_per_kv_pad:
+                W_v_expanded = torch.repeat_interleave(pca['W_v'], q_per_kv, dim=0) # [Hq, D, D]
+                mean_v_expanded = torch.repeat_interleave(pca['mean_v'], q_per_kv, dim=0) # [Hq, D]
+            else:
+                W_v_expanded = pca['W_v'].unsqueeze(1).expand(Hk, q_per_kv, D, D).reshape(Hq, D, D)
+                mean_v_expanded = pca['mean_v'].unsqueeze(1).expand(Hk, q_per_kv, D).reshape(Hq, D)
+                
+            W_v_expanded = W_v_expanded.to(out_rot_view.device).to(out_rot_view.dtype)
+            mean_v_expanded = mean_v_expanded.to(out_rot_view.device).to(out_rot_view.dtype)
+            
+            # out_unrot[b, h, d] = sum_e out_rot[b, h, e] * W.T[h, e, d] = out_rot * W[h, d, e]
+            out_unrot_3d = torch.einsum('b h e, h d e -> b h d', out_rot_view, W_v_expanded) + mean_v_expanded.unsqueeze(0)
+            
+            return out_unrot_3d.to(out_dtype)
         else:
             out_unrot = torch.mm(output_rot.reshape(N, D), H16)   # fresh fp16
         return out_unrot.view(B, Hq, D).to(out_dtype)

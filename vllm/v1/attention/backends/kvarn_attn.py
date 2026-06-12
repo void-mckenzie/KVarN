@@ -892,12 +892,10 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # Cached fp16 Hadamard for the rotate-on-store matmul in
         # do_kv_cache_update (avoids a per-call .float() cast that allocates).
         self._H_fp16: torch.Tensor | None = None
-        
-        # PCA static weights
-        self._W_k: torch.Tensor | None = None
-        self._W_v: torch.Tensor | None = None
-        self._mean_k: torch.Tensor | None = None
-        self._mean_v: torch.Tensor | None = None
+
+        # PCA static weights (per-layer dict, keyed by layer_id)
+        self._pca_weights: dict[int, dict] | None = None
+        self._layer_id: int | None = None
 
         # Store-side rotation scratch (pre-allocated by _ensure_pool so the
         # captured forward never allocates). Shapes:
@@ -1032,18 +1030,33 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # Cached fp16 Hadamard for the rotate-on-store matmul.
         if self._H_fp16 is None:
             self._H_fp16 = self._hadamard(device).to(torch.float16).contiguous()
-            
-        if os.environ.get("KVARN_USE_PCA") == "1" and self._W_k is None:
-            # Assuming pca_scales.pt is in the current working directory for now
+
+        if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights is None:
+            # Extract layer_id from layer_name (e.g. "model.layers.7.self_attn" -> 7)
+            import re
+            self._layer_id = -1
+            layer_name = getattr(self, "layer_name", "") or ""
+            if layer_name:
+                m = re.search(r"layers\.(\d+)\b", layer_name)
+                if m:
+                    self._layer_id = int(m.group(1))
+
+            # Load per-layer PCA weights
             pca_path = os.environ.get("KVARN_PCA_PATH", "pca_scales.pt")
             if os.path.exists(pca_path):
                 pca_data = torch.load(pca_path, map_location=device)
-                self._W_k = pca_data["W_k"].to(torch.float16).contiguous()
-                self._mean_k = pca_data["mean_k"].to(torch.float16).contiguous()
-                self._W_v = pca_data["W_v"].to(torch.float16).contiguous()
-                self._mean_v = pca_data["mean_v"].to(torch.float16).contiguous()
+                self._pca_weights = {}
+                for layer_idx, weights in pca_data.items():
+                    self._pca_weights[layer_idx] = {
+                        'W_k': weights['W_k'].to(torch.float16).contiguous(),
+                        'W_v': weights['W_v'].to(torch.float16).contiguous(),
+                        'mean_k': weights['mean_k'].to(torch.float16).contiguous(),
+                        'mean_v': weights['mean_v'].to(torch.float16).contiguous(),
+                    }
+                print(f"[KVARN_LAYER] Loaded PCA weights for {len(self._pca_weights)} layers (this layer: {self._layer_id})")
             else:
                 print(f"[KVARN_LAYER] WARNING: KVARN_USE_PCA=1 but {pca_path} not found!")
+                self._pca_weights = {}
 
         # One-time flush-kernel warmup (issue #15). The Sinkhorn + int4-store
         # kernels are exercised ONLY at a tile-boundary flush, which never
@@ -1204,9 +1217,10 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             V_S_ROW_OFFSET=cfg.v_s_row_offset, V_ZP_OFFSET=cfg.v_zp_offset,
         )
         # 1. Single-stage fused kernel — runs the @triton.autotune sweep.
+        q_bias = None  # No PCA bias in warmup
         _kvarn_fused_decode_kernel[(B, Hk)](
-            q, bt, sl, b2s, cache, pool_k, pool_v, out, self.scale,
-            Hq * D, D, bt.stride(0), cache.stride(0), cache.stride(1),
+            q, q_bias, bt, sl, b2s, cache, pool_k, pool_v, out, self.scale,
+            Hq * D, D, 0, 0, bt.stride(0), cache.stride(0), cache.stride(1),
             pool_k.stride(0), pool_k.stride(1), pool_k.stride(2),
             Hq * D, D, **common,
         )
@@ -1219,8 +1233,8 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         mid_o = torch.zeros(B * Hq, splits, D, dtype=torch.float32, device=device)
         mid_lse = torch.zeros(B * Hq, splits, dtype=torch.float32, device=device)
         _kvarn_fused_decode_stage1[(B, Hk, splits)](
-            q, bt, sl, b2s, cache, pool_k, pool_v, mid_o, mid_lse, self.scale,
-            Hq * D, D, bt.stride(0), cache.stride(0), cache.stride(1),
+            q, q_bias, bt, sl, b2s, cache, pool_k, pool_v, mid_o, mid_lse, self.scale,
+            Hq * D, D, 0, 0, bt.stride(0), cache.stride(0), cache.stride(1),
             pool_k.stride(0), pool_k.stride(1), pool_k.stride(2),
             mid_o.stride(0), mid_o.stride(1), mid_lse.stride(0),
             BLOCK_N=_bn, NUM_KV_SPLITS=splits, HQ=Hq,
@@ -1359,8 +1373,11 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             K_rot_DG = kvarn_dequant_tile_k(
                 k_packed, s_col_K, zp_K, s_row_K, group=group, bits=cfg.key_bits)
             # Un-rotate: [D, group] → [group, D] (= K rows-tokens), then ⋅H to undo rotation
-            if os.environ.get("KVARN_USE_PCA") == "1" and self._W_k is not None:
-                K_unrot = K_rot_DG.T.float() @ self._W_k.T.float() + self._mean_k.float()
+            if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights and self._layer_id in self._pca_weights:
+                pca = self._pca_weights[self._layer_id]
+                W_k_head = pca['W_k'][h, :, :]  # [D, D]
+                mean_k_head = pca['mean_k'][h, :]  # [D]
+                K_unrot = K_rot_DG.T @ W_k_head.T + mean_k_head  # [group, D]
             else:
                 K_unrot = K_rot_DG.T @ H  # [group, D]
             K_out[:, h, :] = K_unrot.to(torch.float16)
@@ -1378,8 +1395,11 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             zp_V = flat[cfg.v_zp_offset:cfg.v_zp_offset + group * 2].view(torch.float16)
             V_rot_GD = kvarn_dequant_tile_v(
                 v_packed, s_col_V, s_row_V, zp_V, head_dim=D, bits=cfg.value_bits)
-            if os.environ.get("KVARN_USE_PCA") == "1" and self._W_v is not None:
-                V_unrot = V_rot_GD.float() @ self._W_v.T.float() + self._mean_v.float()
+            if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights and self._layer_id in self._pca_weights:
+                pca = self._pca_weights[self._layer_id]
+                W_v_head = pca['W_v'][h, :, :]  # [D, D]
+                mean_v_head = pca['mean_v'][h, :]  # [D]
+                V_unrot = V_rot_GD @ W_v_head.T + mean_v_head  # [group, D]
             else:
                 V_unrot = V_rot_GD @ H  # [group, D]
             V_out[:, h, :] = V_unrot.to(torch.float16)
@@ -1643,11 +1663,19 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # torch.matmul `out=` is capture-friendly (uses the caching allocator's pool).
         k_rot = self._k_rot_scratch[:N]
         v_rot = self._v_rot_scratch[:N]
-        if os.environ.get("KVARN_USE_PCA") == "1" and self._W_k is not None:
-            k_shifted = k_view - self._mean_k.view(1, 1, D)
-            v_shifted = v_view - self._mean_v.view(1, 1, D)
-            torch.matmul(k_shifted, self._W_k, out=k_rot)
-            torch.matmul(v_shifted, self._W_v, out=v_rot)
+        if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights and self._layer_id in self._pca_weights:
+            pca = self._pca_weights[self._layer_id]
+            # k_view, v_view are [N, Hk, D]
+            # mean_k, mean_v are [Hk, D]
+            # W_k, W_v are [Hk, D, D]
+            k_centered = k_view - pca['mean_k'].view(1, Hk, D)
+            v_centered = v_view - pca['mean_v'].view(1, Hk, D)
+            
+            k_pca = torch.einsum('n h d, h d e -> n h e', k_centered, pca['W_k'])
+            v_pca = torch.einsum('n h d, h d e -> n h e', v_centered, pca['W_v'])
+            
+            k_rot.copy_(k_pca)
+            v_rot.copy_(v_pca)
         else:
             torch.matmul(k_view, self._H_fp16, out=k_rot)
             torch.matmul(v_view, self._H_fp16, out=v_rot)
@@ -1820,10 +1848,14 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         H = self._hadamard(device)                                # [D, D] fp32
 
         def _unrot_pool(x: torch.Tensor, is_v: bool = False) -> torch.Tensor:
-            if os.environ.get("KVARN_USE_PCA") == "1" and self._W_k is not None:
-                W = self._W_v if is_v else self._W_k
-                mean = self._mean_v if is_v else self._mean_k
-                return (x.float() @ W.T.float() + mean.float()).to(torch.float16)
+            if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights and self._layer_id in self._pca_weights:
+                pca = self._pca_weights[self._layer_id]
+                W = pca['W_v'] if is_v else pca['W_k'] # [Hk, D, D]
+                mean = pca['mean_v'] if is_v else pca['mean_k'] # [Hk, D]
+                # x shape: [seq, Hk, D] where Hk=2, D=256
+                # Inverse PCA: X_unrot = X_pca @ W.T + mean -> sum_e X[s, h, e] * W[h, d, e]
+                x_unrot = torch.einsum('s h e, h d e -> s h d', x, W) + mean.view(1, Hk, D)
+                return x_unrot.to(torch.float16)
             return (x.float() @ H.T).to(torch.float16)
 
         # Stage α-2: a block lives in the fp16 pool iff it has a slot
@@ -1886,10 +1918,23 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
 
         # q shape: [num_decode_tokens, num_heads, head_dim]
         # num_decode_tokens == B (one token per request)
-        
+
         q_bias = None
-        if os.environ.get("KVARN_USE_PCA") == "1" and self._mean_k is not None:
-            q_bias = (q * self._mean_k.view(1, 1, self.head_size)).sum(dim=-1).float()
+        if os.environ.get("KVARN_USE_PCA") == "1" and self._pca_weights and self._layer_id in self._pca_weights:
+            pca = self._pca_weights[self._layer_id]
+            B_q, Hq, D_q = q.shape
+            Hk = self.num_kv_heads
+            D = self.head_size
+            mean_k = pca['mean_k'] # [Hk, D]
+            # In GQA, query head `h` attends to KV head `h // (Hq / Hk)`
+            q_per_kv = Hq // Hk
+            q_per_kv_pad = 1 << (q_per_kv - 1).bit_length() if q_per_kv > 1 else 1
+            if q_per_kv != q_per_kv_pad:
+                # If non-power of 2, just repeat directly:
+                mean_k_expanded = torch.repeat_interleave(mean_k, q_per_kv, dim=0)
+            else:
+                mean_k_expanded = mean_k.unsqueeze(1).expand(Hk, q_per_kv, D).reshape(Hq, D)
+            q_bias = torch.einsum('b h d, h d -> b h', q, mean_k_expanded.to(q.device).to(q.dtype))
 
         return kvarn_decode_attention(
             query=q,
